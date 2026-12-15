@@ -1377,20 +1377,21 @@ fn handle_ipc_request(
                 (rec, PathBuf::from(&g.config.clips_folder))
             };
             let src_path = PathBuf::from(&src_rec.file_path);
-            if src_path
+            let src_is_mkv = src_path
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(|s| s.eq_ignore_ascii_case("mkv"))
-                .unwrap_or(false)
-            {
-                return IpcResponse::err("Lossless Quick Trim requires an MP4 clip");
-            }
+                .unwrap_or(false);
             let has_non_trim_edits = !muted_audio_tracks.is_empty()
                 || !cut_ranges.is_empty()
                 || !audio_mute_ranges.is_empty();
             let created_unix = unix_now_secs();
             let dst_path = if overwrite {
-                src_path.clone()
+                if src_is_mkv {
+                    src_path.with_extension("mp4")
+                } else {
+                    src_path.clone()
+                }
             } else {
                 let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
                 let suffix = if vertical_9_16 {
@@ -1405,6 +1406,21 @@ fn handle_ipc_request(
                     .unwrap_or_else(|| Path::new("."))
                     .join(format!("{stem}_{suffix}_{created_unix}.mp4"))
             };
+            let dst_existed_before = dst_path.exists();
+            if overwrite && dst_path != src_path {
+                let Ok(g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                let dst_str = dst_path.to_string_lossy();
+                if let Ok(Some(rec)) = g.library.get_by_path(dst_str.as_ref()) {
+                    if rec.id != id {
+                        return IpcResponse::err(format!(
+                            "Another clip already uses {}",
+                            dst_path.display()
+                        ));
+                    }
+                }
+            }
             rewind::log::info(
                 "trim",
                 &format!(
@@ -1448,6 +1464,16 @@ fn handle_ipc_request(
                         return IpcResponse::err("Daemon lock failed");
                     };
                     if overwrite {
+                        let paths_update = if src_is_mkv {
+                            let tp: &Path = if thumb_path.exists() {
+                                &thumb_path
+                            } else {
+                                Path::new("")
+                            };
+                            Some((dst_path.as_path(), tp))
+                        } else {
+                            None
+                        };
                         if let Err(e) = g.library.update_clip_after_edit(
                             id,
                             meta.duration_secs,
@@ -1456,8 +1482,28 @@ fn handle_ipc_request(
                             meta.fps,
                             &meta.codec,
                             size_bytes,
+                            paths_update,
                         ) {
+                            drop(g);
+                            if src_is_mkv && !dst_existed_before {
+                                let _ = std::fs::remove_file(&dst_path);
+                            }
                             return IpcResponse::err(format!("Update clip metadata: {e}"));
+                        }
+                        if src_is_mkv {
+                            let old_thumb = rewind::library::thumb_path_for(&clips_folder, &src_path);
+                            if let Err(e) = std::fs::remove_file(&src_path) {
+                                rewind::log::warn(
+                                    "trim",
+                                    &format!(
+                                        "failed to remove original mkv {}: {e}",
+                                        src_path.display()
+                                    ),
+                                );
+                            }
+                            if thumb_path.exists() {
+                                let _ = std::fs::remove_file(&old_thumb);
+                            }
                         }
                         g.clips_dirty = true;
                         g.push_event(format!("Saved edits to {}", src_rec.title));
@@ -1502,7 +1548,7 @@ fn handle_ipc_request(
                 }
                 Err(e) => {
                     rewind::log::warn("trim", &format!("failed dst={}: {e}", dst_path.display()));
-                    if dst_path != src_path && dst_path.exists() {
+                    if dst_path != src_path && !dst_existed_before && dst_path.exists() {
                         let _ = std::fs::remove_file(&dst_path);
                     }
                     IpcResponse::err(e)

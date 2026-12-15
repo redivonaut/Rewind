@@ -8702,12 +8702,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 );
                                 if save_vis > 0.02 {
                                     let save_fg = Color32::from_rgb(14, 18, 26);
-                                    let is_mkv = clip.file_path.to_ascii_lowercase().ends_with(".mkv");
-                                    let mkv_tip = if is_mkv {
-                                        Some("Trimming MKV clips is not supported yet (MP4 only)")
-                                    } else {
-                                        None
-                                    };
                                     let can_save = save_vis > 0.5;
                                     let mut clicked_copy = false;
                                     let mut clicked_overwrite = false;
@@ -8728,7 +8722,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             Color32::TRANSPARENT,
                                             save_fg,
                                             can_save,
-                                            mkv_tip,
+                                            None,
                                             pill_w,
                                         );
                                         clicked_overwrite = modal_action_pill_sized(
@@ -8740,16 +8734,11 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             Color32::TRANSPARENT,
                                             save_fg,
                                             can_save,
-                                            mkv_tip,
+                                            None,
                                             pill_w,
                                         );
                                     });
-                                    if (clicked_copy || clicked_overwrite) && is_mkv {
-                                        state.status_banner = Some((
-                                            "MKV clips cannot be trimmed yet. Use an MP4 clip.".to_owned(),
-                                            now_secs,
-                                        ));
-                                    } else if clicked_copy {
+                                    if clicked_copy {
                                         let cid = clip.id;
                                         let s = state.trim_start_secs;
                                         let e = state.trim_end_secs;

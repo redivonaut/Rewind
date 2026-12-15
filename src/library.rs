@@ -321,6 +321,7 @@ impl ClipLibrary {
                             m.fps,
                             &m.codec,
                             size_bytes,
+                            None,
                         );
                         if rec.thumb_path.is_empty() || !Path::new(&rec.thumb_path).exists() {
                             let tp = thumb_path_for(clips_root, p);
@@ -473,7 +474,7 @@ impl ClipLibrary {
         Ok(rows.next().and_then(Result::ok))
     }
 
-    fn get_by_path(&self, fp: &str) -> Result<Option<ClipRecord>, String> {
+    pub fn get_by_path(&self, fp: &str) -> Result<Option<ClipRecord>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -600,13 +601,29 @@ impl ClipLibrary {
         fps: u32,
         codec: &str,
         size_bytes: u64,
+        new_paths: Option<(&Path, &Path)>,
     ) -> Result<(), String> {
-        self.conn
-            .execute(
+        match new_paths {
+            Some((file_path, thumb_path)) => self.conn.execute(
+                "UPDATE clips SET duration_secs = ?1, width = ?2, height = ?3, fps = ?4, codec = ?5, size_bytes = ?6, file_path = ?7, thumb_path = ?8 WHERE id = ?9",
+                params![
+                    duration_secs as f64,
+                    width as i64,
+                    height as i64,
+                    fps as i64,
+                    codec,
+                    size_bytes as i64,
+                    file_path.to_string_lossy(),
+                    thumb_path.to_string_lossy(),
+                    id
+                ],
+            ),
+            None => self.conn.execute(
                 "UPDATE clips SET duration_secs = ?1, width = ?2, height = ?3, fps = ?4, codec = ?5, size_bytes = ?6 WHERE id = ?7",
                 params![duration_secs as f64, width as i64, height as i64, fps as i64, codec, size_bytes as i64, id],
-            )
-            .map_err(|e| e.to_string())?;
+            ),
+        }
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 

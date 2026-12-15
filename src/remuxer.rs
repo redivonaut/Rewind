@@ -45,6 +45,80 @@ struct MuxedSample {
     is_sync: bool,
 }
 
+#[derive(Default)]
+struct VideoCodecParams {
+    sps: Vec<Vec<u8>>,
+    pps: Vec<Vec<u8>>,
+    vps: Vec<Vec<u8>>,
+}
+
+/// Converts one encoder packet into an MP4 sample (length-prefixed NAL units,
+/// or raw AV1 OBUs), harvesting codec config NALs along the way.
+fn convert_video_sample(
+    codec: VideoCodec,
+    data: &[u8],
+    params: &mut VideoCodecParams,
+    keyframe: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let mut mp4_sample = Vec::with_capacity(data.len() + 16);
+    let mut is_sync = keyframe;
+
+    if codec == VideoCodec::Av1 {
+        mp4_sample.extend_from_slice(data);
+    } else {
+        let nals = split_annex_b_nals(data);
+        if nals.is_empty() {
+            mp4_sample.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            mp4_sample.extend_from_slice(data);
+        } else {
+            for nal in nals {
+                if nal.is_empty() {
+                    continue;
+                }
+                match codec {
+                    VideoCodec::H264 => {
+                        let nal_type = nal[0] & 0x1F;
+                        if nal_type == 7 && params.sps.is_empty() {
+                            params.sps.push(nal.to_vec());
+                        } else if nal_type == 8 && params.pps.is_empty() {
+                            params.pps.push(nal.to_vec());
+                        } else {
+                            if nal_type == 5 {
+                                is_sync = true;
+                            }
+                            mp4_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                            mp4_sample.extend_from_slice(nal);
+                        }
+                    }
+                    VideoCodec::Hevc => {
+                        let nal_type = (nal[0] >> 1) & 0x3F;
+                        if nal_type == 32 && params.vps.is_empty() {
+                            params.vps.push(nal.to_vec());
+                        } else if nal_type == 33 && params.sps.is_empty() {
+                            params.sps.push(nal.to_vec());
+                        } else if nal_type == 34 && params.pps.is_empty() {
+                            params.pps.push(nal.to_vec());
+                        } else {
+                            if (19..=21).contains(&nal_type) {
+                                is_sync = true;
+                            }
+                            mp4_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                            mp4_sample.extend_from_slice(nal);
+                        }
+                    }
+                    VideoCodec::Av1 => {}
+                }
+            }
+        }
+    }
+
+    if mp4_sample.is_empty() {
+        None
+    } else {
+        Some((mp4_sample, is_sync))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mux_packets_to_file(
     path: &Path,
@@ -156,9 +230,7 @@ pub fn mux_packets_to_mp4(
         mic_pcm.as_slice(),
     ]);
 
-    let mut sps_list: Vec<Vec<u8>> = Vec::new();
-    let mut pps_list: Vec<Vec<u8>> = Vec::new();
-    let mut vps_list: Vec<Vec<u8>> = Vec::new();
+    let mut vparams = VideoCodecParams::default();
     let mut converted_video: Vec<(Vec<u8>, u32, bool)> = Vec::with_capacity(video_pkts.len());
 
     let video_timescale = 90_000_u32;
@@ -178,59 +250,9 @@ pub fn mux_packets_to_mp4(
             .max(1)
             .min(u32::MAX as u64) as u32;
 
-        let mut mp4_sample = Vec::with_capacity(vp.data.len() + 16);
-        let mut is_sync = vp.is_idr_keyframe;
-
-        if codec == VideoCodec::Av1 {
-            mp4_sample.extend_from_slice(&vp.data);
-        } else {
-            let nals = split_annex_b_nals(&vp.data);
-            if nals.is_empty() {
-                mp4_sample.extend_from_slice(&(vp.data.len() as u32).to_be_bytes());
-                mp4_sample.extend_from_slice(&vp.data);
-            } else {
-                for nal in nals {
-                    if nal.is_empty() {
-                        continue;
-                    }
-                    match codec {
-                        VideoCodec::H264 => {
-                            let nal_type = nal[0] & 0x1F;
-                            if nal_type == 7 && sps_list.is_empty() {
-                                sps_list.push(nal.to_vec());
-                            } else if nal_type == 8 && pps_list.is_empty() {
-                                pps_list.push(nal.to_vec());
-                            } else {
-                                if nal_type == 5 {
-                                    is_sync = true;
-                                }
-                                mp4_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                                mp4_sample.extend_from_slice(nal);
-                            }
-                        }
-                        VideoCodec::Hevc => {
-                            let nal_type = (nal[0] >> 1) & 0x3F;
-                            if nal_type == 32 && vps_list.is_empty() {
-                                vps_list.push(nal.to_vec());
-                            } else if nal_type == 33 && sps_list.is_empty() {
-                                sps_list.push(nal.to_vec());
-                            } else if nal_type == 34 && pps_list.is_empty() {
-                                pps_list.push(nal.to_vec());
-                            } else {
-                                if (19..=21).contains(&nal_type) {
-                                    is_sync = true;
-                                }
-                                mp4_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                                mp4_sample.extend_from_slice(nal);
-                            }
-                        }
-                        VideoCodec::Av1 => {}
-                    }
-                }
-            }
-        }
-
-        if !mp4_sample.is_empty() {
+        if let Some((mp4_sample, is_sync)) =
+            convert_video_sample(codec, &vp.data, &mut vparams, vp.is_idr_keyframe)
+        {
             prev_vid_ticks += ticks as u64;
             converted_video.push((mp4_sample, ticks, is_sync));
         }
@@ -331,7 +353,7 @@ impl Drop for RemuxTmpGuard {
     let next_track_id = 2 + audio_tracks_out.len() as u32;
     moov_body.extend_from_slice(&build_mvhd(movie_timescale, movie_dur_ms, next_track_id));
 
-    let v_stsd = build_video_stsd(codec, width, height, &vps_list, &sps_list, &pps_list);
+    let v_stsd = build_video_stsd(codec, width, height, &vparams.vps, &vparams.sps, &vparams.pps);
     moov_body.extend_from_slice(&build_video_trak(
         1,
         movie_dur_ms,
@@ -1034,6 +1056,708 @@ fn ebml_uint(buf: &mut Vec<u8>, id: u32, val: u64) {
 
 fn ebml_f64(buf: &mut Vec<u8>, id: u32, val: f64) {
     ebml_master(buf, id, &val.to_be_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// MKV demuxing / remuxing
+//
+// The recording path writes MKV with Rewind's own muxer, which stores the raw
+// encoder packets (annex-B for H.264/HEVC, OBUs for AV1) and leaves
+// CodecPrivate empty on the video track. This demuxer targets exactly those
+// files: it walks the EBML structure, collects track metadata and block
+// references, and `remux_mkv_to_mp4` rebuilds a regular MP4 from them so the
+// existing lossless trim/editor path keeps working.
+// ---------------------------------------------------------------------------
+
+struct MkvTrackInfo {
+    number: u64,
+    track_type: u8,
+    codec_id: String,
+    codec_private: Vec<u8>,
+    default_duration_ns: u64,
+    width: u32,
+    height: u32,
+}
+
+struct MkvBlockRef {
+    track: u64,
+    timestamp_ticks: i64,
+    keyframe: bool,
+    offset: u64,
+    len: u64,
+}
+
+struct MkvFileInfo {
+    timestamp_scale_ns: u64,
+    tracks: Vec<MkvTrackInfo>,
+    blocks: Vec<MkvBlockRef>,
+}
+
+struct EbmlReader<R: Read + Seek> {
+    inner: R,
+    pos: u64,
+}
+
+impl<R: Read + Seek> EbmlReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, pos: 0 }
+    }
+
+    fn read_exact_bytes(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0_u8; n];
+        self.inner
+            .read_exact(&mut buf)
+            .map_err(|e| format!("read mkv: {e}"))?;
+        self.pos += n as u64;
+        Ok(buf)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let mut b = [0_u8; 1];
+        self.inner
+            .read_exact(&mut b)
+            .map_err(|e| format!("read mkv: {e}"))?;
+        self.pos += 1;
+        Ok(b[0])
+    }
+
+    fn skip(&mut self, n: u64) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let target = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "MKV element size overflow".to_owned())?;
+        self.inner
+            .seek(SeekFrom::Start(target))
+            .map_err(|e| format!("seek mkv: {e}"))?;
+        self.pos = target;
+        Ok(())
+    }
+
+    /// Reads a raw EBML element ID (marker bits kept).
+    fn read_id(&mut self) -> Result<Option<u32>, String> {
+        let first = match self.read_u8() {
+            Ok(b) => b,
+            Err(_) => return Ok(None),
+        };
+        let len = ebml_first_len(first).ok_or_else(|| "invalid EBML id".to_owned())?;
+        if len > 4 {
+            return Err("invalid EBML id length".to_owned());
+        }
+        let mut id = first as u32;
+        for _ in 1..len {
+            id = (id << 8) | self.read_u8()? as u32;
+        }
+        Ok(Some(id))
+    }
+
+    /// Reads an EBML size; `None` means the "unknown size" marker.
+    fn read_size(&mut self) -> Result<Option<u64>, String> {
+        let first = self.read_u8()?;
+        let len = ebml_first_len(first).ok_or_else(|| "invalid EBML size".to_owned())?;
+        let mask = 0xFF_u64 >> len;
+        let mut value = (first as u64) & mask;
+        let mut all_ones = value == mask;
+        for _ in 1..len {
+            let b = self.read_u8()?;
+            value = (value << 8) | b as u64;
+            all_ones = all_ones && b == 0xFF;
+        }
+        Ok(if all_ones { None } else { Some(value) })
+    }
+}
+
+fn ebml_first_len(first: u8) -> Option<u32> {
+    (0..8)
+        .find(|bit| first & (0x80 >> bit) != 0)
+        .map(|bit| bit as u32 + 1)
+}
+
+fn mkv_next_header<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+) -> Result<Option<(u32, Option<u64>, u64)>, String> {
+    let Some(id) = r.read_id()? else {
+        return Ok(None);
+    };
+    let size = r.read_size()?;
+    Ok(Some((id, size, r.pos)))
+}
+
+fn read_ebml_uint<R: Read + Seek>(r: &mut EbmlReader<R>, size: u64) -> Result<u64, String> {
+    if size > 8 {
+        return Err("EBML uint too large".to_owned());
+    }
+    let bytes = r.read_exact_bytes(size as usize)?;
+    Ok(bytes.iter().fold(0_u64, |acc, &b| (acc << 8) | b as u64))
+}
+
+fn parse_mkv_file(path: &Path) -> Result<MkvFileInfo, String> {
+    let f = File::open(path).map_err(|e| format!("open mkv: {e}"))?;
+    let file_len = f.metadata().map_err(|e| format!("stat mkv: {e}"))?.len();
+    let mut r = EbmlReader::new(BufReader::with_capacity(256 * 1024, f));
+    let mut info = MkvFileInfo {
+        timestamp_scale_ns: 1_000_000,
+        tracks: Vec::new(),
+        blocks: Vec::new(),
+    };
+    let mut found_segment = false;
+    while let Some((id, size, payload_pos)) = mkv_next_header(&mut r)? {
+        if id == 0x18538067 {
+            found_segment = true;
+            let end = size
+                .map(|s| payload_pos.saturating_add(s))
+                .unwrap_or(file_len);
+            parse_mkv_segment(&mut r, end, &mut info)?;
+            if size.is_none() {
+                break;
+            }
+        } else if let Some(s) = size {
+            r.skip(s)?;
+        } else {
+            break;
+        }
+    }
+    if !found_segment {
+        return Err("not a Matroska file".to_owned());
+    }
+    Ok(info)
+}
+
+fn parse_mkv_segment<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    info: &mut MkvFileInfo,
+) -> Result<(), String> {
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        match id {
+            0x1549A966 => parse_mkv_info(r, elem_end, info)?,
+            0x1654AE6B => parse_mkv_tracks(r, elem_end, info)?,
+            0x1F43B675 => parse_mkv_cluster(r, elem_end, info)?,
+            _ => r.skip(size)?,
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mkv_info<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    info: &mut MkvFileInfo,
+) -> Result<(), String> {
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        if id == 0x2AD7B1 {
+            info.timestamp_scale_ns = read_ebml_uint(r, size)?.max(1);
+        } else {
+            r.skip(size)?;
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mkv_tracks<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    info: &mut MkvFileInfo,
+) -> Result<(), String> {
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        if id == 0xAE {
+            let mut track = MkvTrackInfo {
+                number: 0,
+                track_type: 0,
+                codec_id: String::new(),
+                codec_private: Vec::new(),
+                default_duration_ns: 0,
+                width: 0,
+                height: 0,
+            };
+            parse_mkv_track_entry(r, elem_end, &mut track)?;
+            if track.number > 0 {
+                info.tracks.push(track);
+            }
+        } else {
+            r.skip(size)?;
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mkv_track_entry<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    track: &mut MkvTrackInfo,
+) -> Result<(), String> {
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        match id {
+            0xD7 => track.number = read_ebml_uint(r, size)?,
+            0x83 => track.track_type = read_ebml_uint(r, size)? as u8,
+            0x86 => {
+                let bytes = r.read_exact_bytes(size as usize)?;
+                track.codec_id = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            0x63A2 => track.codec_private = r.read_exact_bytes(size as usize)?,
+            0x23E383 => track.default_duration_ns = read_ebml_uint(r, size)?,
+            0xE0 => parse_mkv_video_entry(r, elem_end, track)?,
+            _ => r.skip(size)?,
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mkv_video_entry<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    track: &mut MkvTrackInfo,
+) -> Result<(), String> {
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        match id {
+            0xB0 => track.width = read_ebml_uint(r, size)? as u32,
+            0xBA => track.height = read_ebml_uint(r, size)? as u32,
+            _ => r.skip(size)?,
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mkv_cluster<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    info: &mut MkvFileInfo,
+) -> Result<(), String> {
+    let mut cluster_ts: i64 = 0;
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        match id {
+            0xE7 => cluster_ts = read_ebml_uint(r, size)? as i64,
+            0xA3 => {
+                let (track, rel_ts, keyframe, data_off, data_len) =
+                    parse_mkv_block_header(r, elem_end, true)?;
+                info.blocks.push(MkvBlockRef {
+                    track,
+                    timestamp_ticks: cluster_ts + rel_ts as i64,
+                    keyframe,
+                    offset: data_off,
+                    len: data_len,
+                });
+            }
+            0xA0 => parse_mkv_block_group(r, elem_end, cluster_ts, info)?,
+            _ => r.skip(size)?,
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mkv_block_group<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    cluster_ts: i64,
+    info: &mut MkvFileInfo,
+) -> Result<(), String> {
+    let mut block_idx: Option<usize> = None;
+    let mut has_reference = false;
+    while r.pos < end {
+        let Some((id, size, payload_pos)) = mkv_next_header(r)? else {
+            break;
+        };
+        let Some(size) = size else {
+            return Err("unsupported MKV element with unknown size".to_owned());
+        };
+        let elem_end = payload_pos.saturating_add(size);
+        match id {
+            0xA1 => {
+                let (track, rel_ts, _, data_off, data_len) =
+                    parse_mkv_block_header(r, elem_end, false)?;
+                info.blocks.push(MkvBlockRef {
+                    track,
+                    timestamp_ticks: cluster_ts + rel_ts as i64,
+                    keyframe: true,
+                    offset: data_off,
+                    len: data_len,
+                });
+                block_idx = Some(info.blocks.len() - 1);
+            }
+            0xFB => has_reference = true,
+            _ => r.skip(size)?,
+        }
+        if r.pos < elem_end {
+            r.skip(elem_end - r.pos)?;
+        }
+    }
+    if has_reference {
+        if let Some(i) = block_idx {
+            info.blocks[i].keyframe = false;
+        }
+    }
+    Ok(())
+}
+
+/// Reads a block header and returns
+/// `(track, relative timestamp, keyframe, data offset, data length)`.
+fn parse_mkv_block_header<R: Read + Seek>(
+    r: &mut EbmlReader<R>,
+    end: u64,
+    simple: bool,
+) -> Result<(u64, i16, bool, u64, u64), String> {
+    let first = r.read_u8()?;
+    let len = ebml_first_len(first).ok_or_else(|| "invalid block track number".to_owned())?;
+    let mut track = (first as u64) & (0xFF_u64 >> len);
+    for _ in 1..len {
+        track = (track << 8) | r.read_u8()? as u64;
+    }
+    if track == 0 {
+        return Err("invalid block track number".to_owned());
+    }
+    let ts_hi = r.read_u8()?;
+    let ts_lo = r.read_u8()?;
+    let rel_ts = i16::from_be_bytes([ts_hi, ts_lo]);
+    let flags = r.read_u8()?;
+    if flags & 0x06 != 0 {
+        return Err("laced MKV blocks are not supported".to_owned());
+    }
+    let keyframe = if simple { flags & 0x80 != 0 } else { true };
+    let data_off = r.pos;
+    let data_len = end.saturating_sub(data_off);
+    Ok((track, rel_ts, keyframe, data_off, data_len))
+}
+
+fn read_src_range(
+    src_reader: &mut BufReader<File>,
+    src_pos: &mut u64,
+    offset: u64,
+    size: u64,
+) -> Result<Vec<u8>, String> {
+    const MAX_BLOCK: u64 = 256 * 1024 * 1024;
+    if size > MAX_BLOCK {
+        return Err("MKV block is implausibly large".to_owned());
+    }
+    if *src_pos != offset {
+        src_reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek source mkv: {e}"))?;
+        *src_pos = offset;
+    }
+    let mut buf = vec![0_u8; size as usize];
+    src_reader
+        .read_exact(&mut buf)
+        .map_err(|e| format!("read source mkv: {e}"))?;
+    *src_pos += size;
+    Ok(buf)
+}
+
+/// Rebuilds an MP4 from an MKV clip recorded by Rewind so the lossless trim and
+/// editor paths (which are MP4 based) can process it.
+pub fn remux_mkv_to_mp4(
+    src_path: &Path,
+    dst_path: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Mp4Metadata, String> {
+    if dst_path.exists() {
+        return Err(format!("Output file already exists: {}", dst_path.display()));
+    }
+    let info = parse_mkv_file(src_path)?;
+    let vtrack = info
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .ok_or_else(|| "MKV has no video track".to_owned())?;
+    let codec = match vtrack.codec_id.as_str() {
+        "V_MPEGH/ISO/HEVC" => VideoCodec::Hevc,
+        "V_AV1" => VideoCodec::Av1,
+        "V_MPEG4/ISO/AVC" => VideoCodec::H264,
+        other => return Err(format!("Unsupported MKV video codec: {other}")),
+    };
+    if !vtrack.codec_private.is_empty() {
+        return Err("Only MKV files recorded by Rewind can be remuxed".to_owned());
+    }
+    if vtrack.width == 0 || vtrack.height == 0 {
+        return Err("MKV video track is missing its dimensions".to_owned());
+    }
+    let (width, height) = (vtrack.width, vtrack.height);
+
+    let mut vblocks: Vec<&MkvBlockRef> = info
+        .blocks
+        .iter()
+        .filter(|b| b.track == vtrack.number)
+        .collect();
+    vblocks.sort_by_key(|b| b.timestamp_ticks);
+    if vblocks.is_empty() {
+        return Err("MKV has no video frames".to_owned());
+    }
+
+    if let Some(avail) = crate::library::free_disk_space_bytes(
+        dst_path.parent().unwrap_or_else(|| Path::new(".")),
+    ) {
+        const RESERVE: u64 = 500 * 1024 * 1024;
+        let src_len = fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
+        let needed = src_len.saturating_add(RESERVE);
+        if avail < needed {
+            return Err(format!(
+                "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)",
+                avail / (1024 * 1024),
+                needed / (1024 * 1024)
+            ));
+        }
+    }
+
+    let mut src = BufReader::with_capacity(
+        256 * 1024,
+        File::open(src_path).map_err(|e| format!("open mkv: {e}"))?,
+    );
+    let mut src_pos = u64::MAX;
+    let mut copy_buf = vec![0_u8; 256 * 1024];
+
+    struct MkvRemuxGuard(Option<std::path::PathBuf>);
+    impl Drop for MkvRemuxGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let tmp_dst = dst_path.with_extension("mp4.mkvtmp");
+    let mut tmp_guard = MkvRemuxGuard(Some(tmp_dst.clone()));
+    let mut f = BufWriter::new(
+        File::create(&tmp_dst).map_err(|e| format!("create tmp mp4: {e}"))?,
+    );
+
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"isom");
+    ftyp.extend_from_slice(&512_u32.to_be_bytes());
+    ftyp.extend_from_slice(b"isomiso2avc1mp41");
+    write_box(&mut f, *b"ftyp", &ftyp).map_err(|e| format!("write ftyp: {e}"))?;
+    let mdat_pos = begin_mdat(&mut f)?;
+
+    let ticks_to_100ns =
+        |ticks: i64| -> i64 { ticks.saturating_mul(info.timestamp_scale_ns as i64) / 100 };
+    let video_timescale = 90_000_u32;
+    let mut vparams = VideoCodecParams::default();
+    let mut vid_samples: Vec<MuxedSample> = Vec::with_capacity(vblocks.len());
+    let mut vid_total_ticks = 0_u64;
+    let default_dur_100ns = (vtrack.default_duration_ns / 100) as i64;
+    for (i, b) in vblocks.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("Cancelled".to_owned());
+        }
+        let pts = ticks_to_100ns(b.timestamp_ticks);
+        let dur_100ns = if let Some(next) = vblocks.get(i + 1) {
+            (ticks_to_100ns(next.timestamp_ticks) - pts).max(1)
+        } else if default_dur_100ns > 0 {
+            default_dur_100ns
+        } else if i > 0 {
+            (pts - ticks_to_100ns(vblocks[i - 1].timestamp_ticks)).max(1)
+        } else {
+            333_333
+        };
+        let ticks =
+            (((dur_100ns as u128) * video_timescale as u128 + 5_000_000) / 10_000_000).max(1) as u32;
+        let data = read_src_range(&mut src, &mut src_pos, b.offset, b.len)?;
+        let Some((sample, is_sync)) = convert_video_sample(codec, &data, &mut vparams, b.keyframe)
+        else {
+            continue;
+        };
+        let offset = f.stream_position().map_err(|e| e.to_string())?;
+        f.write_all(&sample).map_err(|e| e.to_string())?;
+        vid_samples.push(MuxedSample {
+            offset,
+            size: sample.len() as u32,
+            duration_ticks: ticks,
+            cts_offset: 0,
+            is_sync,
+        });
+        vid_total_ticks += ticks as u64;
+    }
+    if vid_samples.is_empty() {
+        return Err("MKV video produced zero MP4 samples".to_owned());
+    }
+
+    struct MuxedAudioTrack {
+        name: Vec<u8>,
+        samples: Vec<MuxedSample>,
+        total_ticks: u64,
+        stsd: Vec<u8>,
+        enabled: bool,
+        alternate_group: u16,
+    }
+    let audio_tracks: Vec<&MkvTrackInfo> =
+        info.tracks.iter().filter(|t| t.track_type == 2).collect();
+    let mut audio_out: Vec<MuxedAudioTrack> = Vec::new();
+    for atrk in &audio_tracks {
+        let mut ab: Vec<&MkvBlockRef> = info
+            .blocks
+            .iter()
+            .filter(|b| b.track == atrk.number)
+            .collect();
+        ab.sort_by_key(|b| b.timestamp_ticks);
+        if ab.is_empty() {
+            continue;
+        }
+        let stsd = match atrk.codec_id.as_str() {
+            "A_AAC" => {
+                if atrk.codec_private.is_empty() {
+                    return Err("MKV AAC track is missing its codec config".to_owned());
+                }
+                build_aac_stsd(&atrk.codec_private)
+            }
+            "A_PCM/INT/LIT" => build_pcm_sowt_stsd(),
+            other => return Err(format!("Unsupported MKV audio codec: {other}")),
+        };
+        let is_mix = atrk.number == 2;
+        let name: Vec<u8> = match atrk.number {
+            2 => MIX_TRACK_NAME.as_bytes().to_vec(),
+            3 => b"Microphone".to_vec(),
+            _ => b"Rewind Audio".to_vec(),
+        };
+        let mut samples = Vec::with_capacity(ab.len());
+        let mut total_ticks = 0_u64;
+        for b in ab {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err("Cancelled".to_owned());
+            }
+            if b.len < 4 {
+                continue;
+            }
+            let dur = match atrk.codec_id.as_str() {
+                "A_AAC" => 1024_u32,
+                _ => (b.len / 4) as u32,
+            };
+            if dur == 0 {
+                continue;
+            }
+            let size = b.len.min(u32::MAX as u64) as u32;
+            let offset = copy_src_sample(
+                &mut src,
+                &mut src_pos,
+                b.offset,
+                size,
+                &mut f,
+                &mut copy_buf,
+            )?;
+            samples.push(MuxedSample {
+                offset,
+                size,
+                duration_ticks: dur,
+                cts_offset: 0,
+                is_sync: true,
+            });
+            total_ticks += dur as u64;
+        }
+        if samples.is_empty() {
+            continue;
+        }
+        let enabled = audio_tracks.len() == 1 || is_mix;
+        let alternate_group = if is_mix || audio_tracks.len() == 1 { 0 } else { 1 };
+        audio_out.push(MuxedAudioTrack {
+            name,
+            samples,
+            total_ticks,
+            stsd,
+            enabled,
+            alternate_group,
+        });
+    }
+
+    finish_mdat(&mut f, mdat_pos)?;
+
+    let movie_timescale = 1000_u32;
+    let movie_dur_ms =
+        ((vid_total_ticks * movie_timescale as u64) / video_timescale as u64).max(1) as u32;
+    let mut moov_body = Vec::new();
+    let next_track_id = 2 + audio_out.len() as u32;
+    moov_body.extend_from_slice(&build_mvhd(movie_timescale, movie_dur_ms, next_track_id));
+    let v_stsd = build_video_stsd(codec, width, height, &vparams.vps, &vparams.sps, &vparams.pps);
+    moov_body.extend_from_slice(&build_video_trak(
+        1,
+        movie_dur_ms,
+        video_timescale,
+        vid_total_ticks as u32,
+        width,
+        height,
+        &v_stsd,
+        &vid_samples,
+    ));
+    let audio_timescale = 48_000_u32;
+    for (idx, tr) in audio_out.iter().enumerate() {
+        let dur_ms = ((tr.total_ticks * movie_timescale as u64) / audio_timescale as u64).max(1) as u32;
+        moov_body.extend_from_slice(&build_audio_trak(
+            (idx + 2) as u32,
+            dur_ms,
+            audio_timescale,
+            tr.total_ticks as u32,
+            &tr.stsd,
+            &tr.samples,
+            &tr.name,
+            tr.enabled,
+            tr.alternate_group,
+        ));
+    }
+    write_box(&mut f, *b"moov", &moov_body).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())?;
+    drop(f);
+
+    probe_mp4_metadata(&tmp_dst).map_err(|e| format!("verify remuxed mp4: {e}"))?;
+    fs::rename(&tmp_dst, dst_path).map_err(|e| format!("rename remuxed mp4: {e}"))?;
+    tmp_guard.0 = None;
+    probe_mp4_metadata(dst_path)
 }
 
 fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
@@ -2075,7 +2799,30 @@ pub fn edit_mp4_lossless(
         .map(|e| e.eq_ignore_ascii_case("mkv"))
         .unwrap_or(false)
     {
-        return Err("Lossless Quick Trim requires an MP4 clip".to_owned());
+        if dst_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("mkv"))
+            .unwrap_or(false)
+        {
+            return Err("MKV clips must be saved as MP4".to_owned());
+        }
+        struct RemuxSrcGuard(Option<std::path::PathBuf>);
+        impl Drop for RemuxSrcGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        if build_kept_intervals(spec.start_secs, spec.end_secs, spec.cut_ranges).is_empty() {
+            return Err("Nothing left in clip after cuts".to_owned());
+        }
+        let tmp_mp4 = dst_path.with_extension("mkv-src.mp4");
+        let _ = fs::remove_file(&tmp_mp4);
+        let _guard = RemuxSrcGuard(Some(tmp_mp4.clone()));
+        remux_mkv_to_mp4(src_path, &tmp_mp4, spec.cancel)?;
+        return edit_mp4_lossless(&tmp_mp4, dst_path, spec);
     }
     let kept_intervals = build_kept_intervals(spec.start_secs, spec.end_secs, spec.cut_ranges);
     if kept_intervals.is_empty() {
@@ -2589,6 +3336,185 @@ mod tests {
 
         let fixed = ensure_video_stsd_pasp(&without_pasp);
         assert_eq!(fixed, with_pasp);
+    }
+
+    fn test_video_packet(
+        codec: VideoCodec,
+        i: usize,
+        idr: bool,
+        pts: i64,
+        dur: i64,
+    ) -> EncodedPacket {
+        let mut data: Vec<u8> = match codec {
+            VideoCodec::H264 => {
+                if idr {
+                    vec![
+                        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x01, 0xE8, 0x80,
+                        0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,
+                        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0,
+                    ]
+                } else {
+                    vec![0, 0, 0, 1, 0x41, 0x9A]
+                }
+            }
+            VideoCodec::Hevc => {
+                if idr {
+                    vec![
+                        0, 0, 0, 1, 0x40, 0x01, 0x0C, // VPS (type 32)
+                        0, 0, 0, 1, 0x42, 0x01, 0x01, // SPS (type 33)
+                        0, 0, 0, 1, 0x44, 0x01, 0xC0, // PPS (type 34)
+                        0, 0, 0, 1, 0x26, 0x01, 0xAF, // IDR_W_RADL (type 19)
+                    ]
+                } else {
+                    vec![0, 0, 0, 1, 0x02, 0x01, 0xD0] // TRAIL_R (type 1)
+                }
+            }
+            VideoCodec::Av1 => vec![0x0A, 0x00, 0x00, 0x00],
+        };
+        data.extend_from_slice(&(i as u32).to_be_bytes());
+        EncodedPacket {
+            track: PacketTrack::Video,
+            pts_100ns: pts,
+            dts_100ns: pts,
+            duration_100ns: dur,
+            is_idr_keyframe: idr,
+            data: data.into(),
+        }
+    }
+
+    fn test_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_remuxer_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn mkv_remux_to_mp4_preserves_video_and_audio() {
+        let dir = test_temp_dir("mkv_roundtrip");
+        let fps = 30_u32;
+        let frame_dur = 10_000_000_i64 / fps as i64;
+        let mut pkts: Vec<EncodedPacket> = (0..60)
+            .map(|i| test_video_packet(VideoCodec::H264, i, i % 15 == 0, i as i64 * frame_dur, frame_dur))
+            .collect();
+        for track in [PacketTrack::GameAudio, PacketTrack::MicAudio] {
+            pkts.push(EncodedPacket {
+                track,
+                pts_100ns: 0,
+                dts_100ns: 0,
+                duration_100ns: 20_000_000,
+                is_idr_keyframe: true,
+                data: vec![0_u8; 2 * 48_000 * 4].into(),
+            });
+        }
+        let mkv = dir.join("clip.mkv");
+        mux_packets_to_file(
+            &mkv,
+            &pkts,
+            640,
+            360,
+            fps,
+            VideoCodec::H264,
+            ContainerFormat::Mkv,
+            true,
+        )
+        .expect("mux mkv");
+
+        let mp4 = dir.join("clip.mp4");
+        let meta = remux_mkv_to_mp4(&mkv, &mp4, None).expect("remux mkv to mp4");
+        assert_eq!(meta.width, 640);
+        assert_eq!(meta.height, 360);
+        assert_eq!(meta.fps, fps);
+        assert!(
+            (meta.duration_secs - 2.0).abs() < 0.1,
+            "dur={}",
+            meta.duration_secs
+        );
+        assert_eq!(meta.track_count, 3, "video + mix + mic");
+        assert_eq!(
+            probe_mp4_audio_track_names(&mp4),
+            vec![MIX_TRACK_NAME.to_owned(), "Microphone".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mkv_remux_roundtrips_hevc_and_av1() {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let dir = test_temp_dir("mkv_codec");
+            let fps = 30_u32;
+            let frame_dur = 10_000_000_i64 / fps as i64;
+            let pkts: Vec<EncodedPacket> = (0..30)
+                .map(|i| {
+                    test_video_packet(codec, i, i % 10 == 0, i as i64 * frame_dur, frame_dur)
+                })
+                .collect();
+            let mkv = dir.join("clip.mkv");
+            mux_packets_to_file(
+                &mkv,
+                &pkts,
+                320,
+                240,
+                fps,
+                codec,
+                ContainerFormat::Mkv,
+                false,
+            )
+            .expect("mux mkv");
+            let mp4 = dir.join("clip.mp4");
+            let meta = remux_mkv_to_mp4(&mkv, &mp4, None).expect("remux mkv to mp4");
+            assert_eq!(meta.width, 320);
+            assert_eq!(meta.height, 240);
+            assert_eq!(meta.fps, fps);
+            assert!(
+                (meta.duration_secs - 1.0).abs() < 0.1,
+                "codec={codec:?} dur={}",
+                meta.duration_secs
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn mkv_edit_trim_auto_remuxes() {
+        let dir = test_temp_dir("mkv_trim");
+        let fps = 30_u32;
+        let frame_dur = 10_000_000_i64 / fps as i64;
+        let pkts: Vec<EncodedPacket> = (0..60)
+            .map(|i| test_video_packet(VideoCodec::H264, i, i % 15 == 0, i as i64 * frame_dur, frame_dur))
+            .collect();
+        let mkv = dir.join("clip.mkv");
+        mux_packets_to_file(
+            &mkv,
+            &pkts,
+            640,
+            360,
+            fps,
+            VideoCodec::H264,
+            ContainerFormat::Mkv,
+            false,
+        )
+        .expect("mux mkv");
+
+        let trimmed = dir.join("trimmed.mp4");
+        let spec = ClipEditSpec {
+            start_secs: 0.5,
+            end_secs: 1.5,
+            ..Default::default()
+        };
+        let meta = edit_mp4_lossless(&mkv, &trimmed, &spec).expect("trim mkv via remux");
+        assert!(
+            meta.duration_secs > 0.5 && meta.duration_secs < 1.6,
+            "trimmed dur={}",
+            meta.duration_secs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
